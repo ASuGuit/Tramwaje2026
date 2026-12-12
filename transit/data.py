@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import zipfile
 from functools import lru_cache
 from pathlib import Path
@@ -34,11 +35,12 @@ def parse_days(spec: str | None) -> list[str]:
 
 
 def load_labels(day: str) -> pd.DataFrame:
-    """Etykiety jednego dnia (dzień = doba kalendarzowa obserwacji), oczyszczone: bez przystanku
-    początkowego i bez artefaktów, z kierunkiem i celem kursu (direction_id, headsign)."""
+    """Etykiety jednego dnia (dzień = doba kalendarzowa obserwacji), oczyszczone: bez linii nocnych,
+    bez przystanku początkowego i bez artefaktów, z kierunkiem i celem kursu (direction_id, headsign)."""
     df = pd.read_parquet(config.DATA_DIR / "labels" / f"{day}.parquet")
     lo, hi = config.DELAY_RANGE_S
-    df = df[(df["stop_sequence"] > 0) & df["delay_s"].between(lo, hi)].copy()
+    df = df[(df["stop_sequence"] > 0) & df["delay_s"].between(lo, hi)
+            & ~df["route_id"].map(config.is_night_route)].copy()
     if pd.api.types.is_datetime64_any_dtype(df["scheduled_ts"]):
         df["scheduled_ts"] = to_unix(df["scheduled_ts"])
         df["observed_ts"] = to_unix(df["observed_ts"])
@@ -140,17 +142,45 @@ def services_on(day: str, version: str) -> set[str]:
     return on
 
 
-def scheduled_arrivals(day: str, route_id: str | None = None, stop_id: str | None = None) -> pd.DataFrame:
-    """Wszystkie zaplanowane przyjazdy tramwajów w danym dniu (kursy rozpoczęte tego dnia)."""
+SCHEDULE_COLUMNS = ["service_date", "trip_id", "route_id", "direction_id", "headsign",
+                    "stop_sequence", "stop_id", "stop_name", "stop_lat", "stop_lon", "scheduled_ts"]
+
+
+def build_schedule(day: str) -> pd.DataFrame:
+    """Rozkład dnia z GTFS: wszystkie przystanki (także początkowy) kursów linii DZIENNYCH tego dnia."""
     version = gtfs_version_for(day)
     st = tram_stop_times(version)
-    st = st[st["service_id"].isin(services_on(day, version)) & (st["stop_sequence"] > 0)]
+    st = st[st["service_id"].isin(services_on(day, version)) & ~st["route_id"].map(config.is_night_route)].copy()
+    midnight = pd.Timestamp(day, tz=config.TZ)
+    st["scheduled_ts"] = to_unix(midnight + pd.to_timedelta(st["sched_offset_s"], unit="s"))
+    st["service_date"] = day
+    st = st.merge(stops(version), on="stop_id", how="left")
+    return st[SCHEDULE_COLUMNS].sort_values(["trip_id", "stop_sequence"]).reset_index(drop=True)
+
+
+def schedule(day: str) -> pd.DataFrame:
+    """Rozkład dnia z cache (data/schedule/). Jak pytania: raz zbudowany się nie zmienia,
+    a paczka studenta ma tylko cache (bez starszych wersji GTFS). FileNotFoundError, gdy brak."""
+    cache = config.DATA_DIR / "schedule" / f"{day}.parquet"
+    if cache.exists():
+        return pd.read_parquet(cache)
+    s = build_schedule(day)
+    try:  # zapis atomowy; w piaskownicy (dane tylko do odczytu) po prostu pomijamy cache
+        cache.parent.mkdir(exist_ok=True)
+        tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+        s.to_parquet(tmp, index=False)
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    return s
+
+
+def scheduled_arrivals(day: str, route_id: str | None = None, stop_id: str | None = None) -> pd.DataFrame:
+    """Zaplanowane przyjazdy linii dziennych w danym dniu (bez przystanku początkowego)."""
+    st = schedule(day)
+    st = st[st["stop_sequence"] > 0]
     if route_id is not None:
         st = st[st["route_id"] == route_id]
     if stop_id is not None:
         st = st[st["stop_id"] == stop_id]
-    midnight = pd.Timestamp(day, tz=config.TZ)
-    st = st.copy()
-    st["scheduled_ts"] = to_unix(midnight + pd.to_timedelta(st["sched_offset_s"], unit="s"))
-    st["service_date"] = day
-    return st.merge(stops(version)[["stop_id", "stop_name"]], on="stop_id", how="left")
+    return st.reset_index(drop=True)

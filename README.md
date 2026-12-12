@@ -1,6 +1,6 @@
 # Czy tramwaj przyjedzie na czas? Uczenie strumieniowe z River
 
-Przewidujemy opóźnienie tramwajów MPK Poznań na przystanku, do 24 h naprzód,
+Przewidujemy opóźnienie tramwajów MPK Poznań na przystanku, od 15 min do 5 h naprzód,
 modelem uczonym przyrostowo (online) w bibliotece [River](https://riverml.xyz).
 
 **Ty piszesz tylko dwa pliki:** [`student/features.py`](student/features.py) i [`student/model.py`](student/model.py).
@@ -33,7 +33,7 @@ i ~15 tys. obserwacji), więc test działa bez pobierania czegokolwiek. `check` 
 |---|---|
 | import i `build_model()` | model ma `predict_one` i `learn_one` (`observe_one` jest opcjonalna) |
 | przebieg strumienia | brak wyjątków, wszystkie prognozy są skończonymi liczbami (bez NaN i inf) |
-| zapis modelu | model da się zapisać i odczytać (pickle): **obowiązkowe**, serwer zapisuje model po każdej dobie |
+| zapis modelu | model da się zapisać i odczytać (pickle): **obowiązkowe**, serwer zapisuje model po każdym dniu |
 | porównanie | tabela MAE Twojego modelu i modeli odniesienia **na tych samych pytaniach** |
 | czas | szacowany pełny przebieg na serwerze mieści się w limicie 30 min |
 
@@ -75,37 +75,65 @@ Wynik pojawi się na **https://vps-f0fe9047.vps.ovh.net/** w ciągu kilku minut
 ## Zadanie
 
 Dla pytania *„tramwaj linii L ma być na przystanku S o godzinie T; jakie będzie opóźnienie?”*,
-zadanego **15 min, 1 h, 3 h, 6 h lub 24 h** przed T, model zwraca opóźnienie w sekundach.
+zadanego **15 min, 30 min, 1 h, 3 h lub 5 h** przed T, model zwraca opóźnienie w sekundach.
 Z prognozy liczymy też klasyfikację *„spóźniony”* (> 180 s).
+
+### Dzień
+
+Zadanie dzieli się na **dni**. Liczą się wszystkie linie dzienne, które kursują danego dnia
+(ok. 19–21 linii; linie nocne 201, 202 są wycięte). Jeżdżą mniej więcej od 4:00 (w niedzielę od 5:00)
+do 23:50, a żaden kurs nie przechodzi przez północ. Każdy dzień jest zamknięty:
+
+- pytania padają dopiero po pierwszym kursie dnia, więc pytania 5 h dotyczą przyjazdów od ok. 9:00,
+- odpowiedź przychodzi tego samego dnia; pytania bez odpowiedzi przepadają po ostatnim kursie,
+- na następny dzień przechodzi **tylko obiekt modelu** (wszystko, czego się nauczył),
+- rozkład może być **inny każdego dnia**: nowa wersja rozkładu co kilka dni, inne linie w weekend,
+  linie zastępcze, a `trip_id` są nowe każdego dnia (wczorajszy kurs nigdy nie wróci).
+  Wiedzę między dniami opieraj na przystanku, linii, kierunku i godzinie, nie na kursie.
 
 ### Jak działa strumień
 
 ```
-czas ─────────────────────────────────────────────────────────────────────────►
-  Obs  Obs  Query(x)  Obs  Obs  Obs  Answer(y)  Obs  Query(x)  Obs ...
-             │                         ▲
-             └── predict_one(x) ───────┘── learn_one(x, y)  (gdy tramwaj minie przystanek)
+czas (jeden dzień) ───────────────────────────────────────────────────────────────►
+  Start  Obs  Obs  Query(x)  Obs  Obs  Obs  Answer(y)  Obs  Query(x)  Obs ...
+    │               │                         ▲
+    │               └── predict_one(x) ───────┘── learn_one(x, y)  (gdy tramwaj minie przystanek)
+    └── start_day(day): data i rozkład dnia, przed pierwszym kursem
   Obs = observe_one(obs): KAŻDY tramwaj, który minął KAŻDY przystanek
 ```
 
-Trzy rodzaje zdarzeń, w kolejności czasu, jak na żywo:
+Cztery rodzaje zdarzeń, w kolejności czasu, jak na żywo:
 
-| zdarzenie | metoda modelu | ile na dobę | co niesie |
+| zdarzenie | metoda modelu | ile na dzień (pon–pt) | co niesie |
 |---|---|---|---|
-| obserwacja | `observe_one(obs)` (opcjonalna) | ~80 tys. | tramwaj minął przystanek: kurs, przystanek, planowy i faktyczny czas, opóźnienie |
-| pytanie | `predict_one(x)` | ~40 tys. | o przyjazd z rozkładu, 15 min … 24 h przed planowym czasem |
-| odpowiedź | `learn_one(x, y)` | ~37 tys. | faktyczne opóźnienie dla wcześniejszego pytania |
+| początek dnia | `start_day(day)` (opcjonalna) | 1 | data i rozkład linii dziennych na ten dzień |
+| obserwacja | `observe_one(obs)` (opcjonalna) | ~78 tys. | tramwaj minął przystanek: kurs, przystanek, planowy i faktyczny czas, opóźnienie |
+| pytanie | `predict_one(x)` | ~38 tys. | o przyjazd z rozkładu, 15 min … 5 h przed planowym czasem |
+| odpowiedź | `learn_one(x, y)` | ~35 tys. | faktyczne opóźnienie dla wcześniejszego pytania |
+
+W weekend kursów jest mniej (sobota ~70%, niedziela ~55% dnia roboczego).
 
 **Pytania** to losowe (deterministycznie, po hashu) 10% planowych przyjazdów z rozkładu; każdy wylosowany
-przyjazd dostaje pytanie z każdym horyzontem. Padają przez całą dobę, w chwili *planowy przyjazd − horyzont*.
-Na pytanie 24 h odpowiedź przychodzi dobę później, a model w tym czasie widzi dziesiątki tysięcy innych zdarzeń.
-Ok. 7% pytań nie dostaje odpowiedzi (przystanek pominięty w danych): te nie liczą się do wyniku.
+przyjazd dostaje pytanie z każdym horyzontem, w chwili *planowy przyjazd − horyzont*, o ile ta chwila
+wypada po pierwszym kursie dnia. Na pytanie 5 h odpowiedź przychodzi po 5 h, a model w tym czasie widzi
+dziesiątki tysięcy innych zdarzeń. Ok. 8% pytań nie dostaje odpowiedzi (przystanek pominięty w danych):
+te nie liczą się do wyniku.
 
 **Obserwacje** to jedyne źródło „bieżącego stanu sieci”: nikt nie poda Ci w `x`, jak bardzo spóźniony
 jest teraz kurs czy linia. Szablon (`LiveState` w `features.py`) liczy ostatnie opóźnienie kursu i średnią
 linii; reszta należy do Ciebie.
 
 ### Co dostaje model
+
+Początek dnia `day` (`start_day`, raz na dzień, przed wszystkimi innymi zdarzeniami):
+
+| pole | opis |
+|---|---|
+| `date`, `weekday` | data (`datetime.date`) i dzień tygodnia (0 = poniedziałek … 6 = niedziela) |
+| `first_dt`, `last_dt` | pierwszy i ostatni kurs dnia według rozkładu |
+| `routes` | linie kursujące tego dnia, np. `["1", "3", …, "97"]` |
+| `stops` | `{stop_id: {"stop_name", "lat", "lon"}}`: przystanki dnia |
+| `trips` | `{trip_id: {"route_id", "direction_id", "headsign", "stops": [{"stop_sequence", "stop_id", "scheduled_dt"}, …]}}`: wszystkie kursy dnia z planowymi godzinami na każdym przystanku |
 
 Pytanie `x`:
 
@@ -115,7 +143,7 @@ Pytanie `x`:
 | `trip_id` | kurs (ten sam identyfikator co w obserwacjach) |
 | `stop_id`, `stop_name`, `stop_sequence` | przystanek i jego numer w kursie |
 | `scheduled_dt`, `asked_dt` | planowy przyjazd i chwila pytania (`datetime`, Europe/Warsaw) |
-| `horizon_min` | ile minut przed przyjazdem pada pytanie (15, 60, 180, 360, 1440) |
+| `horizon_min` | ile minut przed przyjazdem pada pytanie (15, 30, 60, 180, 300) |
 
 Obserwacja `obs`:
 
@@ -134,22 +162,24 @@ python -m transit.run --eval-from 2026-12-01   # metryki tylko od tej daty (mode
                                                # symulacja rankingu prywatnego na „przyszłych” dniach
 ```
 
-Wyniki: `results/<nazwa>/` (`summary.csv`, `predictions.parquet`, `model.pkl`, `state/` = stan po każdej dobie).
-Jedna doba na zapisanym stanie (to robi serwer): `python -m transit.daily --state results/<nazwa>/state --day RRRR-MM-DD`.
+Wyniki: `results/<nazwa>/` (`summary.csv`, `predictions.parquet`, `model.pkl`, `state/` = stan po każdym dniu).
+Jeden dzień na zapisanym stanie (to robi serwer): `python -m transit.daily --state results/<nazwa>/state --day RRRR-MM-DD`.
 Nie zmieniaj `transit/config.py`: inne ustawienia dadzą inne pytania niż na serwerze.
 
 ### Pułapki
 
 - **`None`**: model liniowy go nie przyjmie. Zamień na 0 i dodaj flagę.
 - **Nie modyfikuj `x` ani `obs`** w miejscu. Używaj `def`/`class` zamiast `lambda`: model jest zapisywany
-  (pickle) po każdej dobie, a model, którego nie da się zapisać, odpada.
+  (pickle) po każdym dniu, a model, którego nie da się zapisać, odpada.
 - **Cechy z chwili pytania.** `learn_one(x, y)` przychodzi później niż `predict_one(x)`; do tego czasu
   zobaczysz już obserwację tego samego przyjazdu. Jeśli policzysz cechy „bieżącego stanu” dopiero
   w `learn_one`, model nauczy się podglądać odpowiedź. Szablon zapamiętuje cechy z `predict_one` (`TramModel._asked`).
-- **Stan tylko w modelu.** Między dobami przetrwa wyłącznie obiekt modelu (pickle); zmienne globalne
-  w module znikają (na serwerze każda doba to osobny proces).
-- **Pamięć.** Słowniki rosnące bez końca (np. po `trip_id` × dzień) w końcu przekroczą 2 GB albo limit
-  300 MB zapisanego modelu: czyść stare wpisy.
+- **Stan tylko w modelu.** Między dniami przetrwa wyłącznie obiekt modelu (pickle); zmienne globalne
+  w module znikają (na serwerze każdy dzień to osobny proces).
+- **Pamięć.** Słowniki po `trip_id` czyść w `start_day` (szablon tak robi): wczorajsze kursy nie wrócą,
+  a słowniki rosnące bez końca w końcu przekroczą 2 GB albo limit 300 MB zapisanego modelu.
+- **Nowe kategorie.** Nowa linia albo przystanek mogą pojawić się dowolnego dnia; model musi sobie
+  z nimi poradzić (one-hot daje nowej kategorii wagę 0; w średnich grupowych wróć do średniej ogólnej).
 
 ## Zgłaszanie rozwiązań (ranking)
 
@@ -161,7 +191,7 @@ python -m transit.run --export                # zapisuje student/model.pkl i stu
 git add student/ && git commit -m "TargetAgg dla przystanku" && git push
 ```
 
-**Co robi serwer z modelem.** Wczytuje `model.pkl` i dalej go uczy na kolejnych dobach, od dnia po
+**Co robi serwer z modelem.** Wczytuje `model.pkl` i dalej go uczy na kolejnych dniach, od dnia po
 `trained_until` z `model.json`, dokładnie jak `python -m transit.run --init student/model.pkl`.
 Bez `model.pkl` model startuje od zera (`build_model()`) od pierwszego dnia danych.
 Model może być nauczony offline dowolnie (np. na wszystkich pobranych etykietach), byle się

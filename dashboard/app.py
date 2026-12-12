@@ -217,15 +217,14 @@ with tab_ask:
 
         c4, c5, c6 = st.columns(3)
         now_dt = dt.datetime.now(stream.TZ)
-        day = c4.date_input("Dzień", now_dt.date(), min_value=now_dt.date(),
-                            max_value=(now_dt + dt.timedelta(hours=24)).date())
+        day = c4.date_input("Dzień", now_dt.date(), min_value=now_dt.date(), max_value=now_dt.date())
         hour = c5.time_input("Godzina", (now_dt + dt.timedelta(minutes=30)).time().replace(second=0, microsecond=0),
                              step=dt.timedelta(minutes=5))
         window = c6.slider("Okno ± [min]", 10, 90, 30, step=10)
         target = dt.datetime.combine(day, hour, tzinfo=stream.TZ)
 
-        if target.timestamp() > now + 24 * 3600:
-            st.error("Pytamy maksymalnie 24 h do przodu.")
+        if target.timestamp() > now + max(config.HORIZONS_MIN) * 60:
+            st.error(f"Pytamy maksymalnie {max(config.HORIZONS_MIN) // 60} h do przodu, w obrębie dnia.")
         else:
             qs = live.queries_for(route, stop_opts[stop_key], int(target.timestamp()), now_ts=now,
                                   window_min=window)

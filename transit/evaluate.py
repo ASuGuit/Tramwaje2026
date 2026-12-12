@@ -1,6 +1,8 @@
 """Ewaluacja progresywna z opóźnioną etykietą.
 
-Obserwacja: model.observe_one(obs), jeśli model ma tę metodę. Dla każdego pytania:
+Początek dnia: model.start_day(day), jeśli model ma tę metodę (pytania bez odpowiedzi
+z poprzedniego dnia przepadają). Obserwacja: model.observe_one(obs), jeśli model ma tę
+metodę. Dla każdego pytania:
 model.predict_one(x) w chwili pytania; gdy (później) przyjdzie
 odpowiedź: zapis błędu i model.learn_one(x, y). Model nigdy nie widzi odpowiedzi
 przed udzieleniem prognozy.
@@ -14,9 +16,9 @@ import numpy as np
 import pandas as pd
 
 from . import config
-from .stream import Answer, Observation, Query
+from .stream import Answer, DayStart, Observation, Query
 
-HORIZON_BUCKETS = {15: "15 min", 60: "1 h", 180: "3 h", 360: "6 h", 1440: "24 h"}
+HORIZON_BUCKETS = {15: "15 min", 30: "30 min", 60: "1 h", 180: "3 h", 300: "5 h"}
 
 
 Pending = dict[str, tuple[dict, float, dict]]   # qid -> (x, prognoza, meta): pytania czekające na odpowiedź
@@ -25,15 +27,20 @@ Pending = dict[str, tuple[dict, float, dict]]   # qid -> (x, prognoza, meta): py
 def run(model, events, progress_every: int = 20_000, pending: Pending | None = None) -> pd.DataFrame:
     """Przepuszcza zdarzenia przez model; zwraca prognozy pytań, które dostały odpowiedź.
 
-    `pending` przenosi pytania bez odpowiedzi między kolejnymi wywołaniami (dobami):
-    słownik jest modyfikowany w miejscu."""
+    `pending`: pytania czekające na odpowiedź (słownik modyfikowany w miejscu). DayStart go
+    czyści, bo odpowiedzi nigdy nie przechodzą na następny dzień."""
     if pending is None:
         pending = {}
     observe = getattr(model, "observe_one", None)   # opcjonalna: model może ignorować obserwacje
+    start_day = getattr(model, "start_day", None)    # opcjonalna: model może ignorować początek dnia
     rows = []
     abs_err, n, t0 = 0.0, 0, time.time()
     for ev in events:
-        if isinstance(ev, Observation):
+        if isinstance(ev, DayStart):
+            pending.clear()
+            if start_day is not None:
+                start_day(ev.day)
+        elif isinstance(ev, Observation):
             if observe is not None:
                 observe(dict(ev.obs))
         elif isinstance(ev, Query):
@@ -53,15 +60,6 @@ def run(model, events, progress_every: int = 20_000, pending: Pending | None = N
                 print(f"  {n:>8} odpowiedzi | MAE {abs_err / n:6.1f} s | {n / (time.time() - t0):,.0f} zdarzeń/s",
                       flush=True)
     return pd.DataFrame(rows)
-
-
-def expire(pending: Pending, now_ts: int, hours: float = config.QUESTION_EXPIRY_H) -> int:
-    """Usuwa pytania, na które odpowiedź już nie przyjdzie (planowy przyjazd dawniej niż `hours` temu).
-    Zwraca liczbę usuniętych."""
-    old = [q for q, (_, _, meta) in pending.items() if meta["scheduled_ts"] + hours * 3600 < now_ts]
-    for q in old:
-        del pending[q]
-    return len(old)
 
 
 def summarize(pred: pd.DataFrame, threshold: float = config.LATE_THRESHOLD_S,

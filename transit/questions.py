@@ -4,9 +4,10 @@ Pytanie (Query): "o godzinie T tramwaj linii L ma być na przystanku S;
 jakie będzie opóźnienie?", zadane w chwili asked_ts = T - horyzont.
 
 Pytania powstają z ROZKŁADU (GTFS), nie z etykiet: losujemy deterministycznie
-(hash) ułamek SAMPLE_FRAC planowych przyjazdów tramwajów danej doby kursowej
-i dla każdego zadajemy pytanie z każdym horyzontem. Dzięki temu pytania na jutro
-są znane już dziś, zanim tramwaj przyjedzie. Odpowiedź (faktyczne opóźnienie)
+(hash) ułamek SAMPLE_FRAC planowych przyjazdów linii dziennych danego dnia
+i dla każdego zadajemy pytanie z każdym horyzontem, ale tylko gdy chwila pytania
+wypada po pierwszym kursie tego dnia (pytania nie przechodzą przez noc). Dzięki temu
+pytania są znane z góry, zanim tramwaj przyjedzie. Odpowiedź (faktyczne opóźnienie)
 dokleja strumień z etykiet (stream.py); pytanie bez etykiety (np. przystanek
 pominięty przez feed) zostaje bez odpowiedzi i nie liczy się do metryk.
 
@@ -31,7 +32,7 @@ QUESTION_COLUMNS = [
 
 
 def _signature() -> str:
-    s = f"v2|{config.HORIZONS_MIN}|{config.SAMPLE_FRAC}"
+    s = f"v3|{config.HORIZONS_MIN}|{config.SAMPLE_FRAC}|night{config.NIGHT_ROUTE_MIN}"
     return hashlib.md5(s.encode()).hexdigest()[:8]
 
 
@@ -46,18 +47,22 @@ def qid(service_date: pd.Series, trip_id: pd.Series, stop_sequence: pd.Series, h
 
 
 def build_questions(day: str) -> pd.DataFrame:
-    """Pytania o przyjazdy kursów doby kursowej `day` (kurs po północy należy do poprzedniej doby)."""
+    """Pytania o przyjazdy linii dziennych dnia `day`, zadane nie wcześniej niż pierwszy kurs dnia."""
     try:
-        arr = data.scheduled_arrivals(day)
+        sched = data.schedule(day)
     except FileNotFoundError:  # brak rozkładu obejmującego ten dzień
         return pd.DataFrame(columns=QUESTION_COLUMNS)
+    if sched.empty:
+        return pd.DataFrame(columns=QUESTION_COLUMNS)
+    day_start = int(sched["scheduled_ts"].min())   # pierwszy kurs dnia
+    arr = sched[sched["stop_sequence"] > 0]
     arr = arr[_sampled(arr)]
     parts = []
     for h in config.HORIZONS_MIN:
         q = arr.copy()
         q["horizon_min"] = h
         q["asked_ts"] = q["scheduled_ts"] - h * 60
-        parts.append(q)
+        parts.append(q[q["asked_ts"] >= day_start])
     q = pd.concat(parts, ignore_index=True)
     q["qid"] = qid(q["service_date"], q["trip_id"], q["stop_sequence"], q["horizon_min"])
     return q[QUESTION_COLUMNS].sort_values(["asked_ts", "qid"]).reset_index(drop=True)

@@ -32,6 +32,9 @@ class CurrentDelay(base.Regressor):
         self._trip: dict = {}    # trip_id -> (opóźnienie, czas obserwacji)
         self._route: dict = {}   # route_id -> (średnia krocząca opóźnienia, czas)
 
+    def start_day(self, day):
+        self._trip, self._route = {}, {}   # nowy dzień: wczorajsze kursy już nie jeżdżą
+
     def observe_one(self, obs):
         t = obs["observed_dt"].timestamp()
         self._trip[obs["trip_id"]] = (obs["delay_s"], t)

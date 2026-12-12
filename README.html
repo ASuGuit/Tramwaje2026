@@ -26,7 +26,7 @@ li { margin: 4px 0; }
 <body>
 <main>
 <h1 id="czy-tramwaj-przyjedzie-na-czas-uczenie-strumieniowe-z-river">Czy tramwaj przyjedzie na czas? Uczenie strumieniowe z River</h1>
-<p>Przewidujemy opóźnienie tramwajów MPK Poznań na przystanku, do 24 h naprzód, modelem uczonym przyrostowo (online) w bibliotece <a href="https://riverml.xyz">River</a>.</p>
+<p>Przewidujemy opóźnienie tramwajów MPK Poznań na przystanku, od 15 min do 5 h naprzód, modelem uczonym przyrostowo (online) w bibliotece <a href="https://riverml.xyz">River</a>.</p>
 <p><strong>Ty piszesz tylko dwa pliki:</strong> <a href="student/features.py"><code>student/features.py</code></a> i <a href="student/model.py"><code>student/model.py</code></a>. Cała reszta (zbieranie danych, etykiety, pytania, strumień, ewaluacja, dashboard) jest gotowa.</p>
 <h2 id="praca-lokalna-krok-po-kroku">Praca lokalna krok po kroku</h2>
 <h3 id="0-instalacja-raz">0. Instalacja (raz)</h3>
@@ -43,7 +43,7 @@ git lfs install                                         # Git LFS, potrzebny do 
 <tbody>
 <tr><td>import i <code>build_model()</code></td><td>model ma <code>predict_one</code> i <code>learn_one</code> (<code>observe_one</code> jest opcjonalna)</td></tr>
 <tr><td>przebieg strumienia</td><td>brak wyjątków, wszystkie prognozy są skończonymi liczbami (bez NaN i inf)</td></tr>
-<tr><td>zapis modelu</td><td>model da się zapisać i odczytać (pickle): <strong>obowiązkowe</strong>, serwer zapisuje model po każdej dobie</td></tr>
+<tr><td>zapis modelu</td><td>model da się zapisać i odczytać (pickle): <strong>obowiązkowe</strong>, serwer zapisuje model po każdym dniu</td></tr>
 <tr><td>porównanie</td><td>tabela MAE Twojego modelu i modeli odniesienia <strong>na tych samych pytaniach</strong></td></tr>
 <tr><td>czas</td><td>szacowany pełny przebieg na serwerze mieści się w limicie 30 min</td></tr>
 </tbody></table>
@@ -64,24 +64,40 @@ python -m transit.run --export                # model nauczony na wszystkich dni
 git add student/ &amp;&amp; git commit -m &quot;opis zmiany&quot; &amp;&amp; git push</code></pre>
 <p>Wynik pojawi się na <strong><a href="https://vps-f0fe9047.vps.ovh.net/">https://vps-f0fe9047.vps.ovh.net/</a></strong> w ciągu kilku minut (szczegóły w sekcji „Zgłaszanie rozwiązań” poniżej).</p>
 <h2 id="zadanie">Zadanie</h2>
-<p>Dla pytania <em>„tramwaj linii L ma być na przystanku S o godzinie T; jakie będzie opóźnienie?”</em>, zadanego <strong>15 min, 1 h, 3 h, 6 h lub 24 h</strong> przed T, model zwraca opóźnienie w sekundach. Z prognozy liczymy też klasyfikację <em>„spóźniony”</em> (&gt; 180 s).</p>
+<p>Dla pytania <em>„tramwaj linii L ma być na przystanku S o godzinie T; jakie będzie opóźnienie?”</em>, zadanego <strong>15 min, 30 min, 1 h, 3 h lub 5 h</strong> przed T, model zwraca opóźnienie w sekundach. Z prognozy liczymy też klasyfikację <em>„spóźniony”</em> (&gt; 180 s).</p>
+<h3 id="dzień">Dzień</h3>
+<p>Zadanie dzieli się na <strong>dni</strong>. Liczą się wszystkie linie dzienne, które kursują danego dnia (ok. 19–21 linii; linie nocne 201, 202 są wycięte). Jeżdżą mniej więcej od 4:00 (w niedzielę od 5:00) do 23:50, a żaden kurs nie przechodzi przez północ. Każdy dzień jest zamknięty:</p>
+<ul><li>pytania padają dopiero po pierwszym kursie dnia, więc pytania 5 h dotyczą przyjazdów od ok. 9:00,</li><li>odpowiedź przychodzi tego samego dnia; pytania bez odpowiedzi przepadają po ostatnim kursie,</li><li>na następny dzień przechodzi <strong>tylko obiekt modelu</strong> (wszystko, czego się nauczył),</li><li>rozkład może być <strong>inny każdego dnia</strong>: nowa wersja rozkładu co kilka dni, inne linie w weekend, linie zastępcze, a <code>trip_id</code> są nowe każdego dnia (wczorajszy kurs nigdy nie wróci). Wiedzę między dniami opieraj na przystanku, linii, kierunku i godzinie, nie na kursie.</li></ul>
 <h3 id="jak-działa-strumień">Jak działa strumień</h3>
-<pre><code>czas ─────────────────────────────────────────────────────────────────────────►
-  Obs  Obs  Query(x)  Obs  Obs  Obs  Answer(y)  Obs  Query(x)  Obs ...
-             │                         ▲
-             └── predict_one(x) ───────┘── learn_one(x, y)  (gdy tramwaj minie przystanek)
+<pre><code>czas (jeden dzień) ───────────────────────────────────────────────────────────────►
+  Start  Obs  Obs  Query(x)  Obs  Obs  Obs  Answer(y)  Obs  Query(x)  Obs ...
+    │               │                         ▲
+    │               └── predict_one(x) ───────┘── learn_one(x, y)  (gdy tramwaj minie przystanek)
+    └── start_day(day): data i rozkład dnia, przed pierwszym kursem
   Obs = observe_one(obs): KAŻDY tramwaj, który minął KAŻDY przystanek</code></pre>
-<p>Trzy rodzaje zdarzeń, w kolejności czasu, jak na żywo:</p>
+<p>Cztery rodzaje zdarzeń, w kolejności czasu, jak na żywo:</p>
 <table>
-<thead><tr><th>zdarzenie</th><th>metoda modelu</th><th>ile na dobę</th><th>co niesie</th></tr></thead>
+<thead><tr><th>zdarzenie</th><th>metoda modelu</th><th>ile na dzień (pon–pt)</th><th>co niesie</th></tr></thead>
 <tbody>
-<tr><td>obserwacja</td><td><code>observe_one(obs)</code> (opcjonalna)</td><td>~80 tys.</td><td>tramwaj minął przystanek: kurs, przystanek, planowy i faktyczny czas, opóźnienie</td></tr>
-<tr><td>pytanie</td><td><code>predict_one(x)</code></td><td>~40 tys.</td><td>o przyjazd z rozkładu, 15 min … 24 h przed planowym czasem</td></tr>
-<tr><td>odpowiedź</td><td><code>learn_one(x, y)</code></td><td>~37 tys.</td><td>faktyczne opóźnienie dla wcześniejszego pytania</td></tr>
+<tr><td>początek dnia</td><td><code>start_day(day)</code> (opcjonalna)</td><td>1</td><td>data i rozkład linii dziennych na ten dzień</td></tr>
+<tr><td>obserwacja</td><td><code>observe_one(obs)</code> (opcjonalna)</td><td>~78 tys.</td><td>tramwaj minął przystanek: kurs, przystanek, planowy i faktyczny czas, opóźnienie</td></tr>
+<tr><td>pytanie</td><td><code>predict_one(x)</code></td><td>~38 tys.</td><td>o przyjazd z rozkładu, 15 min … 5 h przed planowym czasem</td></tr>
+<tr><td>odpowiedź</td><td><code>learn_one(x, y)</code></td><td>~35 tys.</td><td>faktyczne opóźnienie dla wcześniejszego pytania</td></tr>
 </tbody></table>
-<p><strong>Pytania</strong> to losowe (deterministycznie, po hashu) 10% planowych przyjazdów z rozkładu; każdy wylosowany przyjazd dostaje pytanie z każdym horyzontem. Padają przez całą dobę, w chwili <em>planowy przyjazd − horyzont</em>. Na pytanie 24 h odpowiedź przychodzi dobę później, a model w tym czasie widzi dziesiątki tysięcy innych zdarzeń. Ok. 7% pytań nie dostaje odpowiedzi (przystanek pominięty w danych): te nie liczą się do wyniku.</p>
+<p>W weekend kursów jest mniej (sobota ~70%, niedziela ~55% dnia roboczego).</p>
+<p><strong>Pytania</strong> to losowe (deterministycznie, po hashu) 10% planowych przyjazdów z rozkładu; każdy wylosowany przyjazd dostaje pytanie z każdym horyzontem, w chwili <em>planowy przyjazd − horyzont</em>, o ile ta chwila wypada po pierwszym kursie dnia. Na pytanie 5 h odpowiedź przychodzi po 5 h, a model w tym czasie widzi dziesiątki tysięcy innych zdarzeń. Ok. 8% pytań nie dostaje odpowiedzi (przystanek pominięty w danych): te nie liczą się do wyniku.</p>
 <p><strong>Obserwacje</strong> to jedyne źródło „bieżącego stanu sieci”: nikt nie poda Ci w <code>x</code>, jak bardzo spóźniony jest teraz kurs czy linia. Szablon (<code>LiveState</code> w <code>features.py</code>) liczy ostatnie opóźnienie kursu i średnią linii; reszta należy do Ciebie.</p>
 <h3 id="co-dostaje-model">Co dostaje model</h3>
+<p>Początek dnia <code>day</code> (<code>start_day</code>, raz na dzień, przed wszystkimi innymi zdarzeniami):</p>
+<table>
+<thead><tr><th>pole</th><th>opis</th></tr></thead>
+<tbody>
+<tr><td><code>date</code>, <code>weekday</code></td><td>data (<code>datetime.date</code>) i dzień tygodnia (0 = poniedziałek … 6 = niedziela)</td></tr>
+<tr><td><code>first_dt</code>, <code>last_dt</code></td><td>pierwszy i ostatni kurs dnia według rozkładu</td></tr>
+<tr><td><code>routes</code></td><td>linie kursujące tego dnia, np. <code>[&quot;1&quot;, &quot;3&quot;, …, &quot;97&quot;]</code></td></tr>
+<tr><td><code>stops</code></td><td><code>{stop_id: {&quot;stop_name&quot;, &quot;lat&quot;, &quot;lon&quot;}}</code>: przystanki dnia</td></tr>
+<tr><td><code>trips</code></td><td><code>{trip_id: {&quot;route_id&quot;, &quot;direction_id&quot;, &quot;headsign&quot;, &quot;stops&quot;: [{&quot;stop_sequence&quot;, &quot;stop_id&quot;, &quot;scheduled_dt&quot;}, …]}}</code>: wszystkie kursy dnia z planowymi godzinami na każdym przystanku</td></tr>
+</tbody></table>
 <p>Pytanie <code>x</code>:</p>
 <table>
 <thead><tr><th>pole</th><th>opis</th></tr></thead>
@@ -90,7 +106,7 @@ git add student/ &amp;&amp; git commit -m &quot;opis zmiany&quot; &amp;&amp; git
 <tr><td><code>trip_id</code></td><td>kurs (ten sam identyfikator co w obserwacjach)</td></tr>
 <tr><td><code>stop_id</code>, <code>stop_name</code>, <code>stop_sequence</code></td><td>przystanek i jego numer w kursie</td></tr>
 <tr><td><code>scheduled_dt</code>, <code>asked_dt</code></td><td>planowy przyjazd i chwila pytania (<code>datetime</code>, Europe/Warsaw)</td></tr>
-<tr><td><code>horizon_min</code></td><td>ile minut przed przyjazdem pada pytanie (15, 60, 180, 360, 1440)</td></tr>
+<tr><td><code>horizon_min</code></td><td>ile minut przed przyjazdem pada pytanie (15, 30, 60, 180, 300)</td></tr>
 </tbody></table>
 <p>Obserwacja <code>obs</code>:</p>
 <table>
@@ -105,14 +121,14 @@ git add student/ &amp;&amp; git commit -m &quot;opis zmiany&quot; &amp;&amp; git
 <h3 id="przydatne-opcje">Przydatne opcje</h3>
 <pre><code class="language-bash">python -m transit.run --eval-from 2026-12-01   # metryki tylko od tej daty (model uczy się od początku):
                                                # symulacja rankingu prywatnego na „przyszłych” dniach</code></pre>
-<p>Wyniki: <code>results/&lt;nazwa&gt;/</code> (<code>summary.csv</code>, <code>predictions.parquet</code>, <code>model.pkl</code>, <code>state/</code> = stan po każdej dobie). Jedna doba na zapisanym stanie (to robi serwer): <code>python -m transit.daily --state results/&lt;nazwa&gt;/state --day RRRR-MM-DD</code>. Nie zmieniaj <code>transit/config.py</code>: inne ustawienia dadzą inne pytania niż na serwerze.</p>
+<p>Wyniki: <code>results/&lt;nazwa&gt;/</code> (<code>summary.csv</code>, <code>predictions.parquet</code>, <code>model.pkl</code>, <code>state/</code> = stan po każdym dniu). Jeden dzień na zapisanym stanie (to robi serwer): <code>python -m transit.daily --state results/&lt;nazwa&gt;/state --day RRRR-MM-DD</code>. Nie zmieniaj <code>transit/config.py</code>: inne ustawienia dadzą inne pytania niż na serwerze.</p>
 <h3 id="pułapki">Pułapki</h3>
-<ul><li><strong><code>None</code></strong>: model liniowy go nie przyjmie. Zamień na 0 i dodaj flagę.</li><li><strong>Nie modyfikuj <code>x</code> ani <code>obs</code></strong> w miejscu. Używaj <code>def</code>/<code>class</code> zamiast <code>lambda</code>: model jest zapisywany (pickle) po każdej dobie, a model, którego nie da się zapisać, odpada.</li><li><strong>Cechy z chwili pytania.</strong> <code>learn_one(x, y)</code> przychodzi później niż <code>predict_one(x)</code>; do tego czasu zobaczysz już obserwację tego samego przyjazdu. Jeśli policzysz cechy „bieżącego stanu” dopiero w <code>learn_one</code>, model nauczy się podglądać odpowiedź. Szablon zapamiętuje cechy z <code>predict_one</code> (<code>TramModel._asked</code>).</li><li><strong>Stan tylko w modelu.</strong> Między dobami przetrwa wyłącznie obiekt modelu (pickle); zmienne globalne w module znikają (na serwerze każda doba to osobny proces).</li><li><strong>Pamięć.</strong> Słowniki rosnące bez końca (np. po <code>trip_id</code> × dzień) w końcu przekroczą 2 GB albo limit 300 MB zapisanego modelu: czyść stare wpisy.</li></ul>
+<ul><li><strong><code>None</code></strong>: model liniowy go nie przyjmie. Zamień na 0 i dodaj flagę.</li><li><strong>Nie modyfikuj <code>x</code> ani <code>obs</code></strong> w miejscu. Używaj <code>def</code>/<code>class</code> zamiast <code>lambda</code>: model jest zapisywany (pickle) po każdym dniu, a model, którego nie da się zapisać, odpada.</li><li><strong>Cechy z chwili pytania.</strong> <code>learn_one(x, y)</code> przychodzi później niż <code>predict_one(x)</code>; do tego czasu zobaczysz już obserwację tego samego przyjazdu. Jeśli policzysz cechy „bieżącego stanu” dopiero w <code>learn_one</code>, model nauczy się podglądać odpowiedź. Szablon zapamiętuje cechy z <code>predict_one</code> (<code>TramModel._asked</code>).</li><li><strong>Stan tylko w modelu.</strong> Między dniami przetrwa wyłącznie obiekt modelu (pickle); zmienne globalne w module znikają (na serwerze każdy dzień to osobny proces).</li><li><strong>Pamięć.</strong> Słowniki po <code>trip_id</code> czyść w <code>start_day</code> (szablon tak robi): wczorajsze kursy nie wrócą, a słowniki rosnące bez końca w końcu przekroczą 2 GB albo limit 300 MB zapisanego modelu.</li><li><strong>Nowe kategorie.</strong> Nowa linia albo przystanek mogą pojawić się dowolnego dnia; model musi sobie z nimi poradzić (one-hot daje nowej kategorii wagę 0; w średnich grupowych wróć do średniej ogólnej).</li></ul>
 <h2 id="zgłaszanie-rozwiązań-ranking">Zgłaszanie rozwiązań (ranking)</h2>
 <p>Zgłoszeniem jest <strong>commit w gałęzi <code>main</code> Twojego repozytorium zespołu</strong>: kod (<code>student/*.py</code>) i nauczony model (<code>student/model.pkl</code> + <code>student/model.json</code>).</p>
 <pre><code class="language-bash">python -m transit.run --export                # zapisuje student/model.pkl i student/model.json
 git add student/ &amp;&amp; git commit -m &quot;TargetAgg dla przystanku&quot; &amp;&amp; git push</code></pre>
-<p><strong>Co robi serwer z modelem.</strong> Wczytuje <code>model.pkl</code> i dalej go uczy na kolejnych dobach, od dnia po <code>trained_until</code> z <code>model.json</code>, dokładnie jak <code>python -m transit.run --init student/model.pkl</code>. Bez <code>model.pkl</code> model startuje od zera (<code>build_model()</code>) od pierwszego dnia danych. Model może być nauczony offline dowolnie (np. na wszystkich pobranych etykietach), byle się wczytywał z <code>student/</code> i bibliotek z <code>requirements.txt</code>.</p>
+<p><strong>Co robi serwer z modelem.</strong> Wczytuje <code>model.pkl</code> i dalej go uczy na kolejnych dniach, od dnia po <code>trained_until</code> z <code>model.json</code>, dokładnie jak <code>python -m transit.run --init student/model.pkl</code>. Bez <code>model.pkl</code> model startuje od zera (<code>build_model()</code>) od pierwszego dnia danych. Model może być nauczony offline dowolnie (np. na wszystkich pobranych etykietach), byle się wczytywał z <code>student/</code> i bibliotek z <code>requirements.txt</code>.</p>
 <ul><li>Serwer sprawdza repozytoria co 5 minut i ocenia <strong>tylko katalog <code>student/</code></strong>. Zmiany w innych plikach nie mają wpływu.</li><li>Ocena odbywa się bez dostępu do internetu, z limitem 2 GB RAM, 1 CPU i 30 minut. Dostępne są tylko biblioteki z <code>requirements.txt</code>.</li><li>Limit: <strong>5 zgłoszeń na dobę</strong>. Nieudane zgłoszenie nie psuje wyniku, bo liczy się ostatnie udane. Log błędu znajdziesz w rankingu („historia i logi”): komunikat i ślad wywołań (plik, linia, funkcja, np. <code>student/model.py:44  w predict_one()</code>), bez treści kodu, bo ranking jest publiczny.</li><li>Najpierw sprawdź lokalnie: <code>python -m transit.run</code>. Jeśli działa u Ciebie, zadziała na serwerze.</li><li><strong>Terminy:</strong> zgłoszenia do <strong>6 stycznia 2027, 23:59</strong>. Ranking końcowy: ostatnie udane zgłoszenie sprzed terminu, które serwer dalej uczy i ocenia na dniach <strong>7–13 stycznia 2027</strong> (nikt ich nie widział w chwili oddania). Dopasowywanie się do rankingu publicznego nic nie da.</li><li><strong>Ranking publiczny</strong> liczony jest na ostatnich 7 dniach danych, tych samych dla wszystkich zespołów.</li></ul>
 <h3 id="git-lfs-krok-po-kroku">Git LFS krok po kroku</h3>
 <p><code>student/model.pkl</code> zmienia się przy każdym zgłoszeniu i bywa duży, dlatego nie trzymamy go w zwykłym gicie, tylko w <a href="https://git-lfs.com">Git LFS</a> (Large File Storage). W repozytorium zostaje mały wskaźnik, a sam plik leży w osobnym magazynie. Wszystko jest już ustawione w pliku <code>.gitattributes</code>:</p>

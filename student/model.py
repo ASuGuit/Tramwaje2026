@@ -1,6 +1,7 @@
 """TU PRACUJESZ: model.
 
 build_model() zwraca obiekt z metodami:
+  * start_day(day)    (opcjonalna) początek dnia: data i rozkład linii dziennych na ten dzień,
   * observe_one(obs)  (opcjonalna) tramwaj minął przystanek: każdy przyjazd, w kolejności czasu,
   * predict_one(x)    prognoza opóźnienia [s] dla pytania,
   * learn_one(x, y)   odpowiedź na wcześniejsze pytanie x: faktyczne opóźnienie y [s].
@@ -8,8 +9,6 @@ Klasyfikacja "spóźniony" (y > 180 s) jest liczona automatycznie z prognozy.
 
 Uruchomienie:  python -m transit.run          (zgłoszenie: python -m transit.run --export)
 """
-import datetime as dt
-
 from river import linear_model, optim
 
 from student.features import LiveState, build_features
@@ -33,10 +32,12 @@ class TramModel:
       8:14       learn_one(x, 95)  regresja poprawia wagi o błąd 95 - 80 = 15 s,
                                    na cechach z 7:58 (zapamiętanych w self._asked)
 
-    To samo pytanie pada też 1 h, 3 h, 6 h i 24 h wcześniej: wtedy kurs zwykle jeszcze nie
+    To samo pytanie pada też 30 min, 1 h, 3 h i 5 h wcześniej: wtedy kurs często jeszcze nie
     jedzie, live_trip_delay_s = None i model opiera się na linii i horyzoncie.
 
-    Cały obiekt (z LiveState i self._asked) jest zapisywany przez pickle po każdej dobie."""
+    Dzień kończy się po ostatnim kursie; następnego dnia start_day(day) zaczyna nowy. Obiekt
+    modelu przechodzi na kolejny dzień (zapisany przez pickle), więc wagi regresji zostają,
+    ale rozkład może być inny: nowe kursy (trip_id są inne każdego dnia), linie, przystanki."""
 
     def __init__(self):
         self.live = LiveState()
@@ -47,6 +48,18 @@ class TramModel:
         # TODO: porównaj inne optymalizatory (optim.Adam, optim.AdaGrad), learning rate, l2
         # TODO: (dla chętnych) tree.HoeffdingTreeRegressor, forest.ARFRegressor
         self._asked: dict = {}   # pytanie -> cechy LiveState z chwili pytania (do learn_one)
+
+    def start_day(self, day: dict) -> None:
+        """Początek dnia (przed pierwszym kursem). day = data + rozkład dnia, np.:
+
+            {"date": date(2026, 12, 3), "weekday": 3, "routes": ["1", "3", …],
+             "trips": {"1_5334159^N+": {"route_id": "13", "headsign": "Starołęka", "stops": [...]}}, …}
+
+        Wczorajsze kursy już nie jeżdżą, a pytania bez odpowiedzi przepadły: czyścimy stan dnia.
+        Wiedza z poprzednich dni zostaje w self.regressor."""
+        self.live = LiveState()
+        self._asked.clear()
+        # TODO: rozkład dnia: np. ile kursów ma linia, ile przystanków ma kurs, kiedy jego start
 
     def observe_one(self, obs: dict) -> None:
         """Obserwacja (każdy przyjazd): tylko aktualizujemy stan sieci, regresja się tu nie uczy."""
@@ -67,10 +80,6 @@ class TramModel:
         if live is None:   # pytanie sprzed startu modelu
             live = self.live.features(x)
         self.regressor.learn_one({**x, **live}, y / 60)          # sekundy → minuty
-        # pytania bez odpowiedzi (przystanek pominięty w danych) nie mogą zostawać w pamięci w nieskończoność
-        if len(self._asked) > 150_000:
-            limit = x["asked_dt"] - dt.timedelta(days=2)
-            self._asked = {k: v for k, v in self._asked.items() if k[3] >= limit}
 
 
 def build_model():

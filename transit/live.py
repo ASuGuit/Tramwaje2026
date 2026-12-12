@@ -27,7 +27,7 @@ def queries_for(route_id: str, stop_id: str, target_ts: int,
     now_ts = int(now_ts or time.time())
     target_day = dt.datetime.fromtimestamp(target_ts, stream.TZ).date()
     frames = []
-    for d in (target_day - dt.timedelta(days=1), target_day):  # kursy po północy należą do poprzedniej doby
+    for d in (target_day,):  # linie dzienne nie przechodzą przez północ
         try:
             frames.append(data.scheduled_arrivals(d.isoformat(), route_id, stop_id))
         except FileNotFoundError:

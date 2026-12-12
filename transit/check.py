@@ -26,7 +26,7 @@ import pandas as pd
 from . import config, daily, data, evaluate, stream
 from .baselines import BASELINES
 
-SAMPLE_DIR = config.ROOT / "transit" / "sample"   # kilka godzin jednej doby: pytania, odpowiedzi, obserwacje
+SAMPLE_DIR = config.ROOT / "transit" / "sample"   # początek jednego dnia: stream.make_sample()
 SERVER_TIMEOUT_S = 1800
 MAX_SUBMISSION_MB = 200    # limit student/model.pkl na serwerze (max_model_mb)
 SERVER_SPEED_FACTOR = 1.5   # serwer liczy kilka zgłoszeń naraz: zakładamy, że jest wolniejszy od laptopa
@@ -47,8 +47,9 @@ def load_events(full: bool) -> tuple[list, str]:
         return stream.window_events(days[-1]), f"pobrane dane: ostatni dzień {days[-1]}"
     if full:
         print(f"{WARN} brak pobranych danych (python -m transit.download), używam próbki")
-    frames = [pd.read_parquet(SAMPLE_DIR / f"{k}.parquet") for k in ("questions", "answers", "observations")]
-    return stream.events_from_frames(*frames), "próbka z repozytorium"
+    frames = [pd.read_parquet(SAMPLE_DIR / f"{k}.parquet") for k in stream.SAMPLE_PARTS]
+    day = (SAMPLE_DIR / "day.txt").read_text().strip()
+    return stream.events_from_frames(*frames, day), "próbka z repozytorium"
 
 
 def main() -> int:

@@ -4,11 +4,12 @@
     python -m transit.daily --state results/moj_stan --day 2026-11-27 --init student/model.pkl
 
 Kroki:
-  1. wczytaj stan z <state>/state.pkl (model + pytania bez odpowiedzi);
+  1. wczytaj stan z <state>/state.pkl (model);
      gdy go nie ma: model z --init (plik .pkl) albo nowy z --model (build_model()),
-  2. przepuść wszystkie zdarzenia doby (obserwacje, pytania, odpowiedzi) przez model,
-  3. usuń pytania, na które odpowiedź już nie przyjdzie (config.QUESTION_EXPIRY_H),
-  4. zapisz prognozy do <state>/predictions/<doba>.parquet i nowy stan (atomowo).
+  2. przepuść wszystkie zdarzenia dnia przez model: start_day (rozkład dnia), obserwacje,
+     pytania, odpowiedzi,
+  3. pytania bez odpowiedzi (np. przystanek pominięty przez feed) przepadają z końcem dnia,
+  4. zapisz prognozy do <state>/predictions/<dzień>.parquet i nowy stan (atomowo).
 
 Stan musi dać się zapisać (pickle) i nie może przekraczać config.MAX_STATE_MB.
 Między dobami nic poza stanem nie przetrwa: zmienne globalne w kodzie studenta
@@ -183,8 +184,8 @@ def process_day(state_dir: Path, day: str, spec: str = "student.model:build_mode
         pred = evaluate.run(state["model"], iter(events), progress_every=0, pending=state["pending"])
     except Exception as e:
         raise DailyError(f"błąd modelu w dobie {day}: {type(e).__name__}: {e}") from e
-    _, end_ts = stream.day_bounds(day)
-    expired = evaluate.expire(state["pending"], end_ts)
+    expired = len(state["pending"])   # dzień zamknięty: odpowiedzi nie przechodzą na następny
+    state["pending"].clear()
     seconds = time.time() - t0
 
     nonfinite = int((~pred["y_pred"].map(math.isfinite)).sum()) if len(pred) else 0

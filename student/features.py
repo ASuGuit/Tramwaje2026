@@ -1,6 +1,8 @@
 """TU PRACUJESZ: cechy.
 
-Model dostaje dwa rodzaje zdarzeń (szczegóły w README):
+Model dostaje trzy rodzaje zdarzeń (szczegóły w README):
+
+0. Początek dnia (start_day): data i rozkład linii dziennych na ten dzień (README: „Początek dnia”).
 
 1. Obserwacja (observe_one): tramwaj minął przystanek. Przychodzi dla KAŻDEGO przyjazdu:
 
@@ -18,15 +20,15 @@ Model dostaje dwa rodzaje zdarzeń (szczegóły w README):
       "route_id": "16", "direction_id": "0", "headsign": "Os. Sobieskiego",
       "trip_id": "1_5334629^N+",          # kurs (ten sam identyfikator co w obserwacjach)
       "stop_id": "1770", "stop_name": "Rondo Kaponiera", "stop_sequence": 20,
-      "horizon_min": 60,                  # ile minut przed przyjazdem pada pytanie
+      "horizon_min": 60,                  # ile minut przed przyjazdem pada pytanie: 15, 30, 60, 180, 300
       "scheduled_dt": datetime(2026, 11, 26, 8, 13, tzinfo=Europe/Warsaw),  # planowy przyjazd
       "asked_dt":     datetime(2026, 11, 26, 7, 13, tzinfo=Europe/Warsaw),  # chwila pytania
     }
 
 Zasady:
   * nie modyfikuj słowników x / obs w miejscu; zwracaj nowe,
-  * używaj zwykłych funkcji i klas (def, class), nie lambd: model jest zapisywany (pickle) po każdej dobie,
-  * cały stan trzymaj w obiekcie modelu (nie w zmiennych globalnych): między dobami przetrwa tylko model,
+  * używaj zwykłych funkcji i klas (def, class), nie lambd: model jest zapisywany (pickle) po każdym dniu,
+  * cały stan trzymaj w obiekcie modelu (nie w zmiennych globalnych): między dniami przetrwa tylko model,
   * None oznacza "nie wiadomo": model liniowy nie przyjmie None, zamień go na liczbę i dodaj flagę.
 """
 from river import compose, preprocessing
@@ -45,7 +47,7 @@ class LiveState:
         self.route = {"14": (55.3, 1764136900.0),                  # linia 14: średnio ~55 s spóźnienia
                       "16": (130.8, 1764136895.0)}
 
-    Słowniki rosną z liczbą kursów (~kilka tysięcy na dobę), więc pamięć jest pod kontrolą."""
+    Słowniki rosną z liczbą kursów (~3,5 tys. na dzień), a start_day zaczyna je od nowa."""
 
     def __init__(self):
         self.trip: dict = {}    # trip_id -> (opóźnienie [s], czas obserwacji [unix], stop_sequence)
@@ -60,7 +62,7 @@ class LiveState:
 
         # Linia: średnia krocząca wykładnicza (EWMA): nowa = 0.9 * stara + 0.1 * obserwacja.
         # Reaguje na zmiany (korek, awaria), a pojedynczy dziwny pomiar jej nie rozwala.
-        # Jeśli linia długo nie jeździła (noc), zaczynamy liczyć od nowa.
+        # Jeśli linia długo nie jeździła (przerwa w kursowaniu), zaczynamy liczyć od nowa.
         prev = self.route.get(obs["route_id"])
         if prev is None or t - prev[1] > MAX_AGE_S:
             self.route[obs["route_id"]] = (obs["delay_s"], t)
@@ -77,7 +79,7 @@ class LiveState:
              "live_trip_stops_to_go": 3,         # ile przystanków dalej jest przystanek z pytania
              "live_route_delay_s": 55.3}         # średnie bieżące opóźnienie linii
 
-        None = "nie wiadomo": kurs jeszcze nie wyjechał (częste przy horyzoncie 6 h i 24 h)
+        None = "nie wiadomo": kurs jeszcze nie wyjechał (częste przy horyzoncie 3 h i 5 h)
         albo ostatnia obserwacja jest starsza niż MAX_AGE_S."""
         now = x["asked_dt"].timestamp()
         out = {}
@@ -93,11 +95,11 @@ class LiveState:
 
 
 def numeric_features(x: dict) -> dict:
-    """Cechy liczbowe w rozsądnej skali (minuty, godziny, doby). Brak wartości → 0 + flaga.
+    """Cechy liczbowe w rozsądnej skali (minuty, godziny). Brak wartości → 0 + flaga.
 
     Dla przykładu z LiveState.features (pytanie z horyzontem 15 min) wynik to:
 
-        {"horizon_days": 0.0104,
+        {"horizon_h": 0.25,
          "live_trip_delay_min": 1.2,   "live_trip_delay_s_known": 1.0,
          "live_route_delay_min": 0.92, "live_route_delay_s_known": 1.0}
 
@@ -108,16 +110,16 @@ def numeric_features(x: dict) -> dict:
     strumienia (kilka obserwacji, wariancja ~0) potrafi dać ogromne wartości
     i "wysadzić" model, dlatego tu skalujemy ręcznie."""
     # (live_trip_stops_to_go z LiveState nie jest tu jeszcze używane)
-    out = {"horizon_days": x["horizon_min"] / 1440}   # 0.01 … 1
+    out = {"horizon_h": x["horizon_min"] / 60}   # 0.25 … 5
     for k in ("live_trip_delay_s", "live_route_delay_s"):
         known = x.get(k) is not None
         # w minutach; opóźnienia sięgają 60 min, a SGD rozbiega się przy dużych cechach:
         # przycinamy do -10 … 30 min (dłuższe opóźnienia i tak są rzadkie)
         out[k.replace("_s", "_min")] = min(max(x[k] / 60, -10.0), 30.0) if known else 0.0
         out[f"{k}_known"] = float(known)
-    # TODO: godzina doby i dzień tygodnia z x["scheduled_dt"]
+    # TODO: godzina i dzień tygodnia z x["scheduled_dt"]
     #       (np. sin/cos godziny, czy weekend, czy szczyt 7-9 / 15-18)
-    # TODO: interakcja: bieżące opóźnienie kursu ma znaczenie przy 15 min, a przy 24 h nie
+    # TODO: interakcja: bieżące opóźnienie kursu ma znaczenie przy 15 min, a przy 5 h mniej
     return out
 
 
@@ -136,7 +138,7 @@ def build_features():
     `+` łączy wyniki obu gałęzi w jeden słownik, `|` to potok (wynik jednego kroku idzie do
     następnego). Model liniowy dostaje np.:
 
-        {"horizon_days": 0.0104, "live_trip_delay_min": 1.2, "live_trip_delay_s_known": 1.0,
+        {"horizon_h": 0.25, "live_trip_delay_min": 1.2, "live_trip_delay_s_known": 1.0,
          "live_route_delay_min": 0.92, "live_route_delay_s_known": 1.0, "route_id_14": 1}
 
     i liczy prognozę jako sumę waga × cecha (+ wyraz wolny)."""
