@@ -11,7 +11,11 @@ Przykłady (z katalogu tramwaje/):
 Każda doba to transit.daily.process_day: po dobie stan (model + pytania bez odpowiedzi)
 jest zapisywany przez pickle i odczytywany na następną dobę, dokładnie jak na serwerze.
 
-Wyniki: results/<nazwa>/predictions.parquet, summary.csv, run.json, model.pkl, state/
+Wyniki: results/<nazwa>/predictions.parquet, summary.csv, ranking.json, run.json, model.pkl, state/
+
+Na końcu dwie tabele: MAE wszystkich pytań z odpowiedzią (jak dotąd) i wynik „jak w rankingu”
+(transit/scoring.py): MAE każdego dnia, ich średnia, kursy bez obserwacji liczone następnym
+tramwajem linii, bez przerw w danych.
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import config, daily, data, evaluate
+from . import config, daily, data, evaluate, scoring
 from .baselines import BASELINES
 from .daily import load_model  # noqa: F401  (używane też przez check.py)
 
@@ -34,7 +38,7 @@ MAX_SUBMISSION_MB = 200   # limit na serwerze (competition.toml: max_model_mb)
 
 
 def run_one(spec: str, name: str, days: list[str], eval_from: str | None, save_model: bool,
-            init: Path | None = None, export: bool = False) -> pd.DataFrame:
+            init: Path | None = None, export: bool = False, unanswered: bool = False) -> pd.DataFrame:
     out = config.RESULTS_DIR / name
     state_dir = out / "state"
     shutil.rmtree(state_dir, ignore_errors=True)
@@ -44,14 +48,17 @@ def run_one(spec: str, name: str, days: list[str], eval_from: str | None, save_m
     state = daily.new_state(spec, init)   # daily.DailyError → obsługa w main()
     preds = []
     for d in days:
-        pred, state = daily.process_day(state_dir, d, spec, init, state=state)
+        pred, state = daily.process_day(state_dir, d, spec, init, state=state, unanswered=True)
         preds.append(pred)
-    pred = pd.concat(preds, ignore_index=True)
+    pred_all = pd.concat(preds, ignore_index=True)   # z pytaniami bez odpowiedzi (y_true = NaN)
+    pred = pred_all[pred_all["y_true"].notna()]
     eval_ts = int(pd.Timestamp(eval_from, tz=config.TZ).timestamp()) if eval_from else None
     summary = evaluate.summarize(pred, eval_from_ts=eval_ts)
+    ranking = ranking_score(pred_all, eval_from)
 
-    pred.to_parquet(out / "predictions.parquet", index=False)
+    (pred_all if unanswered else pred).to_parquet(out / "predictions.parquet", index=False)
     summary.to_csv(out / "summary.csv")
+    (out / "ranking.json").write_text(json.dumps(ranking, indent=1, ensure_ascii=False), encoding="utf-8")
     (out / "run.json").write_text(json.dumps({
         "model": spec, "init": str(init) if init else None, "days": days, "eval_from": eval_from,
         "seconds": round(time.time() - t0, 1), "late_threshold_s": config.LATE_THRESHOLD_S,
@@ -74,8 +81,33 @@ def run_one(spec: str, name: str, days: list[str], eval_from: str | None, save_m
     with pd.option_context("display.float_format", "{:.2f}".format, "display.width", 160,
                            "display.max_columns", None):
         print(summary)
+    print_ranking(ranking)
     print(f"  czas: {time.time() - t0:.0f} s  →  {out}")
     return summary
+
+
+def ranking_score(pred_all: pd.DataFrame, eval_from: str | None) -> dict:
+    """Wynik liczony jak w rankingu (transit/scoring.py, ustawienia domyślne sędziego)."""
+    p = pred_all if not eval_from else pred_all[pred_all["service_date"] >= eval_from]
+    if p.empty:
+        return {}
+    df, counts = scoring.prepare(p, scoring.defaults())
+    if df.empty:
+        return {"counts": counts}
+    return {**scoring.summarize(df), "counts": counts}
+
+
+def print_ranking(r: dict) -> None:
+    if "razem" not in r:
+        return
+    c = r["counts"]
+    days = pd.DataFrame({d: {"MAE": v["MAE"], "pytań": v["n"], "następny tramwaj": c[d]["next_tram"],
+                             "przerwa w danych": c[d]["outage_excluded"]} for d, v in r["dni"].items()}).T
+    days.index = [d[5:] for d in days.index]
+    with pd.option_context("display.float_format", "{:.1f}".format, "display.width", 160):
+        print(f"\n  jak w rankingu: MAE = {r['razem']['MAE']:.2f} s (średnia {len(days)} dni; "
+              + " · ".join(f"{h} {r[h]['MAE']:.1f}" for h in evaluate.HORIZON_BUCKETS.values() if h in r) + ")")
+        print(days.astype({"pytań": int, "następny tramwaj": int, "przerwa w danych": int}).to_string())
 
 
 def main() -> None:
@@ -88,6 +120,8 @@ def main() -> None:
     p.add_argument("--export", action="store_true", help="zapisz model po ostatniej dobie do student/model.pkl")
     p.add_argument("--all-baselines", action="store_true")
     p.add_argument("--no-save-model", action="store_true")
+    p.add_argument("--unanswered", action="store_true",
+                   help="predictions.parquet także z pytaniami bez odpowiedzi (y_true puste; używa sędzia)")
     a = p.parse_args()
 
     days = data.parse_days(a.days)
@@ -99,7 +133,7 @@ def main() -> None:
             "student.model:build_model", "student").replace(":", "_")
         try:
             run_one(spec, name, days, a.eval_from, not a.no_save_model, a.init,
-                    a.export and not a.all_baselines)
+                    a.export and not a.all_baselines, a.unanswered)
         except daily.DailyError as e:
             sys.stdout.flush()
             trace = error_trace(e)

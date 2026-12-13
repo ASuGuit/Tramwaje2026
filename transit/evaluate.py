@@ -24,19 +24,31 @@ HORIZON_BUCKETS = {15: "15 min", 30: "30 min", 60: "1 h", 180: "3 h", 300: "5 h"
 Pending = dict[str, tuple[dict, float, dict]]   # qid -> (x, prognoza, meta): pytania czekające na odpowiedź
 
 
-def run(model, events, progress_every: int = 20_000, pending: Pending | None = None) -> pd.DataFrame:
+def run(model, events, progress_every: int = 20_000, pending: Pending | None = None,
+        unanswered: bool = False) -> pd.DataFrame:
     """Przepuszcza zdarzenia przez model; zwraca prognozy pytań, które dostały odpowiedź.
 
     `pending`: pytania czekające na odpowiedź (słownik modyfikowany w miejscu). DayStart go
-    czyści, bo odpowiedzi nigdy nie przechodzą na następny dzień."""
+    czyści, bo odpowiedzi nigdy nie przechodzą na następny dzień.
+    `unanswered`: dopisz też prognozy pytań, które do końca dnia nie dostały odpowiedzi
+    (y_true = NaN; sędzia może je ocenić inaczej, np. kolejnym tramwajem linii). Pytania
+    te są wtedy usuwane z `pending` (dzień i tak jest zamknięty)."""
     if pending is None:
         pending = {}
+
+    def flush() -> None:
+        if unanswered:
+            rows.extend({**meta, "qid": qid, "answer_ts": None, "y_pred": y_pred, "y_true": float("nan")}
+                        for qid, (_, y_pred, meta) in pending.items())
+            pending.clear()
+
     observe = getattr(model, "observe_one", None)   # opcjonalna: model może ignorować obserwacje
     start_day = getattr(model, "start_day", None)    # opcjonalna: model może ignorować początek dnia
     rows = []
     abs_err, n, t0 = 0.0, 0, time.time()
     for ev in events:
         if isinstance(ev, DayStart):
+            flush()
             pending.clear()
             if start_day is not None:
                 start_day(ev.day)
@@ -52,13 +64,14 @@ def run(model, events, progress_every: int = 20_000, pending: Pending | None = N
                 continue
             x, y_pred, meta = pending.pop(ev.qid)
             model.learn_one(dict(x), ev.y)
-            rows.append({**meta, "answer_ts": ev.ts, "y_pred": y_pred, "y_true": ev.y})
+            rows.append({**meta, "qid": ev.qid, "answer_ts": ev.ts, "y_pred": y_pred, "y_true": ev.y})
             if math.isfinite(y_pred):
                 abs_err += abs(y_pred - ev.y)
             n += 1
             if progress_every and n % progress_every == 0:
                 print(f"  {n:>8} odpowiedzi | MAE {abs_err / n:6.1f} s | {n / (time.time() - t0):,.0f} zdarzeń/s",
                       flush=True)
+    flush()
     return pd.DataFrame(rows)
 
 
@@ -67,6 +80,7 @@ def summarize(pred: pd.DataFrame, threshold: float = config.LATE_THRESHOLD_S,
     """Metryki dla każdego horyzontu i łącznie. Regresja: MAE, RMSE, bias.
     Klasyfikacja 'spóźniony' (opóźnienie > threshold): precision, recall, F1."""
     df = pred if eval_from_ts is None else pred[pred["asked_ts"] >= eval_from_ts]
+    df = df[df["y_true"].notna()]   # pytania bez odpowiedzi (unanswered=True) nie mają wyniku
 
     def metrics(g: pd.DataFrame) -> pd.Series:
         e = g["y_pred"] - g["y_true"]

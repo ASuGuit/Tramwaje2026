@@ -166,11 +166,13 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 
 def process_day(state_dir: Path, day: str, spec: str = "student.model:build_model", init: Path | None = None,
-                state: dict | None = None, quiet: bool = False) -> tuple[pd.DataFrame, dict]:
+                state: dict | None = None, quiet: bool = False,
+                unanswered: bool = False) -> tuple[pd.DataFrame, dict]:
     """Przetwarza dobę `day`. Zwraca (prognozy, nowy stan).
 
     `state` pozwala pominąć wczytywanie z dysku (pełny przebieg lokalny), ale zapis i tak
-    idzie przez pickle, więc model po dobie jest dokładnie tym, co odczyta następna doba."""
+    idzie przez pickle, więc model po dobie jest dokładnie tym, co odczyta następna doba.
+    `unanswered`: prognozy zawierają też pytania bez odpowiedzi (y_true = NaN), dla sędziego."""
     state_dir.mkdir(parents=True, exist_ok=True)
     if state is None:
         state = load_state(state_dir) or new_state(spec, init)
@@ -181,16 +183,18 @@ def process_day(state_dir: Path, day: str, spec: str = "student.model:build_mode
     t0 = time.time()
     events = stream.window_events(day)
     try:
-        pred = evaluate.run(state["model"], iter(events), progress_every=0, pending=state["pending"])
+        pred = evaluate.run(state["model"], iter(events), progress_every=0, pending=state["pending"],
+                            unanswered=unanswered)
     except Exception as e:
         raise DailyError(f"błąd modelu w dobie {day}: {type(e).__name__}: {e}") from e
-    expired = len(state["pending"])   # dzień zamknięty: odpowiedzi nie przechodzą na następny
+    # dzień zamknięty: odpowiedzi nie przechodzą na następny
+    expired = int(pred["y_true"].isna().sum()) if unanswered and len(pred) else len(state["pending"])
     state["pending"].clear()
     seconds = time.time() - t0
 
     nonfinite = int((~pred["y_pred"].map(math.isfinite)).sum()) if len(pred) else 0
     meta.update(first_day=meta["first_day"] or day, last_day=day)
-    info = {"day": day, "events": len(events), "answers": len(pred), "expired": expired,
+    info = {"day": day, "events": len(events), "answers": len(pred) - (expired if unanswered else 0), "expired": expired,
             "pending": len(state["pending"]), "nonfinite": nonfinite, "seconds": round(seconds, 1)}
     meta["history"].append(info)
 
@@ -205,7 +209,7 @@ def process_day(state_dir: Path, day: str, spec: str = "student.model:build_mode
 
     if not quiet:
         mae = (pred["y_pred"] - pred["y_true"]).abs().mean() if len(pred) else float("nan")
-        print(f"  {day}: {len(events):>7} zdarzeń, {len(pred):>6} odpowiedzi, MAE {mae:6.1f} s, "
+        print(f"  {day}: {len(events):>7} zdarzeń, {len(pred) - (expired if unanswered else 0):>6} odpowiedzi, MAE {mae:6.1f} s, "
               f"{seconds:5.1f} s, model {info['model_mb']:.1f} MB", flush=True)
     # następna doba dostaje stan odczytany z pickle, tak jak na serwerze
     nxt = pickle.loads(blob)

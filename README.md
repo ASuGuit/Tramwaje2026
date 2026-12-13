@@ -57,8 +57,10 @@ streamlit run dashboard/app.py               # porównanie wersji, błąd wg hor
 ```
 
 **Wynik lokalny = wynik na serwerze.** Serwer uruchamia dokładnie ten sam kod (`python -m transit.run`,
-z Twoim `model.pkl`: `--init student/model.pkl`) na tych samych zdarzeniach. Jeśli lokalnie masz MAE 64,7 s
-na tych samych dniach, w rankingu też będzie 64,7 s.
+z Twoim `model.pkl`: `--init student/model.pkl`) na tych samych zdarzeniach i liczy wynik tak samo
+([`transit/scoring.py`](transit/scoring.py)). `transit.run` wypisuje na końcu dwie tabele: MAE wszystkich
+pytań z odpowiedzią i **„jak w rankingu”** (MAE każdego dnia i ich średnia, patrz „Jak liczony jest wynik”).
+Porównuj z rankingiem tę drugą, na tych samych dniach: `--eval-from` = pierwszy dzień okna publicznego.
 
 ### 4. Zgłoszenie
 
@@ -85,7 +87,8 @@ Zadanie dzieli się na **dni**. Liczą się wszystkie linie dzienne, które kurs
 do 23:50, a żaden kurs nie przechodzi przez północ. Każdy dzień jest zamknięty:
 
 - pytania padają dopiero po pierwszym kursie dnia, więc pytania 5 h dotyczą przyjazdów od ok. 9:00,
-- odpowiedź przychodzi tego samego dnia; pytania bez odpowiedzi przepadają po ostatnim kursie,
+- odpowiedź przychodzi tego samego dnia; pytania bez odpowiedzi przepadają po ostatnim kursie
+  (w rankingu kurs, który w ogóle nie przyjechał, liczy się następnym tramwajem, patrz „Jak liczony jest wynik”),
 - na następny dzień przechodzi **tylko obiekt modelu** (wszystko, czego się nauczył),
 - rozkład może być **inny każdego dnia**: nowa wersja rozkładu co kilka dni, inne linie w weekend,
   linie zastępcze, a `trip_id` są nowe każdego dnia (wczorajszy kurs nigdy nie wróci).
@@ -116,8 +119,9 @@ W weekend kursów jest mniej (sobota ~70%, niedziela ~55% dnia roboczego).
 **Pytania** to losowe (deterministycznie, po hashu) 10% planowych przyjazdów z rozkładu; każdy wylosowany
 przyjazd dostaje pytanie z każdym horyzontem, w chwili *planowy przyjazd − horyzont*, o ile ta chwila
 wypada po pierwszym kursie dnia. Na pytanie 5 h odpowiedź przychodzi po 5 h, a model w tym czasie widzi
-dziesiątki tysięcy innych zdarzeń. Ok. 8% pytań nie dostaje odpowiedzi (przystanek pominięty w danych):
-te nie liczą się do wyniku.
+dziesiątki tysięcy innych zdarzeń. Ok. 8% pytań nie dostaje odpowiedzi: zwykle przystanek pominięty
+w danych (te nie liczą się do wyniku), czasem cały kurs, który nie przyjechał (w rankingu liczony
+następnym tramwajem, patrz niżej). `learn_one` dostaje tylko prawdziwe odpowiedzi.
 
 **Obserwacje** to jedyne źródło „bieżącego stanu sieci”: nikt nie poda Ci w `x`, jak bardzo spóźniony
 jest teraz kurs czy linia. Szablon (`LiveState` w `features.py`) liczy ostatnie opóźnienie kursu i średnią
@@ -209,6 +213,24 @@ wczytywał z `student/` i bibliotek z `requirements.txt`.
   sprzed terminu, które serwer dalej uczy i ocenia na dniach **7–13 stycznia 2027** (nikt ich nie widział
   w chwili oddania). Dopasowywanie się do rankingu publicznego nic nie da.
 - **Ranking publiczny** liczony jest na ostatnich 7 dniach danych, tych samych dla wszystkich zespołów.
+  Pod rankingiem jest tabela **wyników dziennych**: MAE i miejsce każdego zespołu w każdym dniu.
+
+### Jak liczony jest wynik
+
+Kod: [`transit/scoring.py`](transit/scoring.py), ten sam lokalnie i na serwerze.
+
+1. **MAE każdego dnia osobno**, a wynik w rankingu to **średnia dziennych MAE** (każdy dzień waży tyle
+   samo, choć w weekend pytań jest mniej). Tak samo dla każdego horyzontu.
+2. **Kurs, który nie przyjechał.** Jeśli z kursu nie ma w danym dniu żadnej obserwacji, pytania o niego
+   dostają odpowiedź z perspektywy pasażera: opóźnienie = czas do przyjazdu **następnego tramwaju tej
+   samej linii i kierunku** na tym przystanku (najwyżej 60 min; jeśli w tym czasie nic nie przyjechało,
+   pytanie się nie liczy). To ok. 1–5% pytań dziennie i zwykle 10–20 min czekania, więc mocno podnosi MAE.
+   Model takiej odpowiedzi nie dostaje w `learn_one`; sygnałem jest brak obserwacji z linii.
+3. **Przerwy w danych.** Jeśli przez co najmniej 10 min w całej sieci nie ma żadnej obserwacji (awaria
+   feedu), przyjazdy z tego czasu nie liczą się do wyniku: brak danych to nie brak tramwaju.
+
+Pytania o pojedynczy przystanek pominięty w danych (kurs jechał, ale tego przystanku nie zarejestrowano)
+nadal się nie liczą.
 
 ### Git LFS krok po kroku
 
