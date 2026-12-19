@@ -31,7 +31,7 @@ Zasady:
   * cały stan trzymaj w obiekcie modelu (nie w zmiennych globalnych): między dniami przetrwa tylko model,
   * None oznacza "nie wiadomo": model liniowy nie przyjmie None, zamień go na liczbę i dodaj flagę.
 """
-from river import compose, preprocessing
+from river import compose, preprocessing, stats
 
 MAX_AGE_S = 1800   # obserwacje starsze niż 30 min nie mówią już nic o "teraz"
 
@@ -91,7 +91,31 @@ class LiveState:
 
         route = self.route.get(x["route_id"])
         out["live_route_delay_s"] = route[0] if route is not None and now - route[1] <= MAX_AGE_S else None
+        out["live_trip_age_min"] = (now - trip[1]) / 60 if fresh else None   # ile minut temu widziany
         return out
+
+
+def day_type(d) -> int:
+    """0 = dzień roboczy, 1 = sobota, 2 = niedziela."""
+    return {5: 1, 6: 2}.get(d.weekday(), 0)
+
+
+class History:
+    """MEDIANA opóźnienia (linia, przystanek, godzina, typ dnia) ze WSZYSTKICH obserwacji, przez wszystkie dni."""
+
+    def __init__(self):
+        self.median: dict = {}
+
+    def _key(self, route_id, stop_id, d) -> tuple:
+        return route_id, stop_id, d.hour, day_type(d)
+
+    def update(self, obs: dict) -> None:
+        k = self._key(obs["route_id"], obs["stop_id"], obs["scheduled_dt"])
+        self.median.setdefault(k, stats.Quantile(0.5)).update(obs["delay_s"])
+
+    def features(self, x: dict) -> dict:
+        q = self.median.get(self._key(x["route_id"], x["stop_id"], x["scheduled_dt"]))
+        return {"hist_delay_s": q.get() if q is not None else None}
 
 
 def numeric_features(x: dict) -> dict:
@@ -111,12 +135,15 @@ def numeric_features(x: dict) -> dict:
     i "wysadzić" model, dlatego tu skalujemy ręcznie."""
     # (live_trip_stops_to_go z LiveState nie jest tu jeszcze używane)
     out = {"horizon_h": x["horizon_min"] / 60}   # 0.25 … 5
-    for k in ("live_trip_delay_s", "live_route_delay_s"):
+    for k in ("live_trip_delay_s", "live_route_delay_s", "hist_delay_s"):
         known = x.get(k) is not None
         # w minutach; opóźnienia sięgają 60 min, a SGD rozbiega się przy dużych cechach:
         # przycinamy do -10 … 30 min (dłuższe opóźnienia i tak są rzadkie)
         out[k.replace("_s", "_min")] = min(max(x[k] / 60, -10.0), 30.0) if known else 0.0
         out[f"{k}_known"] = float(known)
+    out["stop_seq"] = min(x["stop_sequence"], 60) / 10   # pozycja przystanku w kursie
+    age = x.get("live_trip_age_min")
+    out["live_trip_age_min"] = age if age is not None else 0.0
     # TODO: godzina i dzień tygodnia z x["scheduled_dt"]
     #       (np. sin/cos godziny, czy weekend, czy szczyt 7-9 / 15-18)
     # TODO: interakcja: bieżące opóźnienie kursu ma znaczenie przy 15 min, a przy 5 h mniej
@@ -132,6 +159,14 @@ def categorical_features(x: dict) -> dict:
     # TODO: przystanek (stop_id), kierunek, linia+kierunek, ...
 
 
+# def group_keys(x):
+#     return {
+#         "route_id": x["route_id"],
+#         "stop_id": x["stop_id"],
+#         "hour": x["scheduled_dt"].hour,
+#     }
+
+
 def build_features():
     """Transformator River: x (z cechami LiveState) → cechy dla modelu.
 
@@ -144,7 +179,10 @@ def build_features():
     i liczy prognozę jako sumę waga × cecha (+ wyraz wolny)."""
     numeric = compose.FuncTransformer(numeric_features)
     categorical = compose.FuncTransformer(categorical_features) | preprocessing.OneHotEncoder()
-    return numeric + categorical
+    # history = compose.FuncTransformer(group_keys) | feature_extraction.TargetAgg(
+    #     by = ["route_id", "stop_id", "hour"], how = stats.Mean()
+    # )
+    return numeric + categorical # + history
     # TODO: historyczna średnia opóźnienia dla grupy (silna cecha!), np.:
     #
     #   def group_keys(x):
